@@ -1,16 +1,18 @@
 export * as ScrumPlugin from "./scrum.js"
 
 import { define } from "@opencode/plugin/effect/plugin"
-import { and, isNull, lt } from "drizzle-orm"
-import { Effect, Schedule, Stream } from "effect"
+import { and, eq, exists, isNull, lt, notLike, sql } from "drizzle-orm"
+import { Duration, Effect, Schedule, Stream } from "effect"
 import { Global } from "@opencode/util/global"
 import { sameDirectory } from "@opencode/util/path"
 import { Agent } from "../agent.js"
 import { Config } from "../config.js"
 import { Database } from "../database/database.js"
+import type { EffectDrizzleSqlite } from "../database/drizzle.js"
 import { AbsolutePath } from "../schema.js"
 import { ProjectTable } from "../project/sql.js"
 import { Session } from "../session.js"
+import { SessionTable } from "../session/sql.js"
 import { SessionMessage } from "../session/message.js"
 import { Todo } from "../todo.js"
 
@@ -22,12 +24,47 @@ import { Todo } from "../todo.js"
 const ScrumSessionID = Session.ID.make("ses_scrum")
 const DAY_MS = 86_400_000
 const IDLE_PROJECT_DAYS = 3
+const SCAN_HOURS = 6
+// One-off checkouts never settle into real projects: release and orchestrator
+// worktrees are created under these roots, and their time_active never moves.
+// Stored paths are slash-normalized (see database/path.ts); the backslash form
+// only survives rows migrated from before that normalization.
+const WORKTREE_ROOT_PATTERNS = [
+  "%/.local/share/opencode/worktree%",
+  "%.local\\share\\opencode\\worktree%",
+  "%opencode-worktrees%",
+] as const
+
+// Projects that had a real life and went quiet: not archived, quieter than the
+// threshold, not an ephemeral worktree checkout, and hosts of at least one
+// session — a directory that was merely touched (backup, evidence dump) has no
+// sessions and would otherwise wake the coordinator forever.
+export function idleProjects(db: EffectDrizzleSqlite.EffectSQLiteDatabase, options: { days: number; now: number }) {
+  return db
+    .select({ id: ProjectTable.id })
+    .from(ProjectTable)
+    .where(
+      and(
+        // Same predicate as Project.list's default: skip archived projects.
+        isNull(ProjectTable.time_archived),
+        lt(ProjectTable.time_active, options.now - options.days * DAY_MS),
+        ...WORKTREE_ROOT_PATTERNS.map((pattern) => notLike(ProjectTable.worktree, pattern)),
+        exists(db.select({ one: sql`1` }).from(SessionTable).where(eq(SessionTable.project_id, ProjectTable.id))),
+      ),
+    )
+    .all()
+}
 
 export const Plugin = define({
   id: "opencode.scrum",
   effect: Effect.fnUntraced(function* (ctx) {
     const config = yield* Config.Service
-    if (Config.latest(yield* config.entries(), "experimental")?.scrum !== true) return
+    // `true` or a settings block enables the coordinator; anything else keeps the plugin dark.
+    const scrum = Config.latest(yield* config.entries(), "experimental")?.scrum
+    if (scrum !== true && typeof scrum !== "object") return
+    const settings = typeof scrum === "object" ? scrum : {}
+    const idleDays = settings.idle_project_days ?? IDLE_PROJECT_DAYS
+    const scanEvery = Duration.hours(settings.scan_hours ?? SCAN_HOURS)
 
     const todo = yield* Todo.Service
     const database = yield* Database.Service
@@ -79,10 +116,11 @@ export const Plugin = define({
         Effect.forkScoped({ startImmediately: true }),
       )
 
-    // Periodic scans, cheap enough to run every six hours:
+    // Periodic scans, cheap enough to run every six hours (experimental.scrum.scan_hours):
     // - a daily board-review digest, so quiet days still get a triage pass;
     // - unclaimed open todos wake scrum once per item, forever (id is the todo id);
-    // - idle projects wake scrum once per project per week.
+    // - idle projects arrive as one joined wake per week, not one per project, so a
+    //   fleet-wide sweep is a single message instead of N self-echoing wakes.
     yield* Effect.gen(function* () {
       yield* wake(
         `msg_scrum_digest_${Math.floor(Date.now() / DAY_MS)}`,
@@ -93,24 +131,15 @@ export const Plugin = define({
         wake(`msg_scrum_unclaimed_${item.id}`, `scrum wake: unclaimed todo in ${item.directory}: "${item.text}"`),
       )
       const week = Math.floor(Date.now() / (7 * DAY_MS))
-      // Same predicate as Project.list's default: skip archived projects.
-      const idle = yield* database.db
-        .select({ id: ProjectTable.id })
-        .from(ProjectTable)
-        .where(
-          and(
-            isNull(ProjectTable.time_archived),
-            lt(ProjectTable.time_active, Date.now() - IDLE_PROJECT_DAYS * DAY_MS),
-          ),
-        )
-        .all()
-        .pipe(Effect.orDie)
-      yield* Effect.forEach(idle, (item) =>
-        wake(
-          `msg_scrum_idle_${item.id}_${week}`,
-          `scrum wake: project ${item.id} has been idle for over ${IDLE_PROJECT_DAYS} days.`,
-        ),
+      const idle = yield* idleProjects(database.db, { days: idleDays, now: Date.now() }).pipe(Effect.orDie)
+      if (idle.length === 0) return
+      const shown = idle.slice(0, 50).map((item) => item.id)
+      yield* wake(
+        `msg_scrum_idle_${week}`,
+        `scrum wake: ${idle.length} project(s) idle for over ${idleDays} day(s): ${shown.join(", ")}${
+          idle.length > shown.length ? ` (+${idle.length - shown.length} more)` : ""
+        }`,
       )
-    }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced("6 hours")), Effect.forkScoped({ startImmediately: true }))
+    }).pipe(Effect.ignore, Effect.repeat(Schedule.spaced(scanEvery)), Effect.forkScoped({ startImmediately: true }))
   }),
 })

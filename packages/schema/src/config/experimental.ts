@@ -1,7 +1,7 @@
 export * as ConfigExperimental from "./experimental.js"
 
 import { Schema } from "effect"
-import { NonNegativeInt, optional } from "../schema.js"
+import { NonNegativeInt, PositiveInt, optional } from "../schema.js"
 import { ConfigModel } from "./model.js"
 import { ConfigPolicy } from "./policy.js"
 
@@ -37,10 +37,24 @@ export class Info extends Schema.Class<Info>("ConfigExperimental.Info")({
   schedules: Schema.Boolean.pipe(optional).annotate({
     description: "Enable experimental scheduled tasks that wake a session with a prompt. Defaults to false.",
   }),
-  scrum: Schema.Boolean.pipe(optional).annotate({
-    description:
-      "Enable the scrum coordinator: adopts a hidden-by-default session running the scrum agent and feeds it coalesced wakes (sessions ending with open todos, unclaimed todos, idle projects). Defaults to false.",
-  }),
+  scrum: Schema.Union([
+    Schema.Boolean,
+    Schema.Struct({
+      idle_project_days: NonNegativeInt.pipe(optional).annotate({
+        description:
+          "How many days a project can go without activity before the coordinator reports it as idle. Defaults to 3.",
+      }),
+      scan_hours: PositiveInt.pipe(optional).annotate({
+        description:
+          "How often the periodic scans run (daily digest, unclaimed todos, idle projects), in hours. Defaults to 6.",
+      }),
+    }),
+  ])
+    .pipe(optional)
+    .annotate({
+      description:
+        "Enable the scrum coordinator: adopts a hidden-by-default session running the scrum agent and feeds it coalesced wakes (sessions ending with open todos, unclaimed todos, idle projects). Defaults to false; a settings block also enables it and tunes the idle threshold and scan cadence.",
+    }),
   artifacts: Schema.Boolean.pipe(optional).annotate({
     description: "Enable experimental artifacts backed by pluggable providers. Defaults to false.",
   }),
